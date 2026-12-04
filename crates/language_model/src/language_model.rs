@@ -144,6 +144,8 @@ pub struct LanguageModel {
     /// Whether this model/provider reports accurate split input/output token
     /// counts. When true, the UI may show separate input/output token indicators.
     pub supports_split_token_display: bool,
+    /// Whether this model accepts a user-selected context window.
+    pub supports_context_window_override: bool,
     /// The model's context-window capacity.
     pub max_token_count: u64,
     /// The advertised model limit, independent of the currently loaded context window.
@@ -216,6 +218,7 @@ impl LanguageModel {
             tool_choice_support: LanguageModelToolChoiceSupport::default(),
             supports_streaming_tools: false,
             supports_split_token_display: false,
+            supports_context_window_override: false,
             max_token_count,
             context_window_limit: None,
             max_input_tokens: max_token_count,

@@ -4960,7 +4960,7 @@ impl ThreadView {
         let thread = self.as_native_thread(cx)?;
         let thread_ref = thread.read(cx);
         let model = thread_ref.model()?;
-        if model.provider_id().0.as_ref() != "ollama" {
+        if !model.supports_context_window_override {
             return None;
         }
         let selected = thread_ref.context_size();

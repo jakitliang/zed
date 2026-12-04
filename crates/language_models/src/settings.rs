@@ -19,6 +19,7 @@ pub struct AllLanguageModelSettings {
     pub anthropic_compatible: HashMap<Arc<str>, AnthropicCompatibleSettings>,
     pub bedrock: AmazonBedrockSettings,
     pub deepseek: DeepSeekSettings,
+    pub fastflowlm_api_url: Option<String>,
     pub google: GoogleSettings,
     pub llama_cpp: LlamaCppSettings,
     pub lmstudio: LmStudioSettings,
@@ -66,6 +67,7 @@ impl settings::Settings for AllLanguageModelSettings {
         let x_ai = language_models.x_ai.unwrap();
         let zed_dot_dev = language_models.zed_dot_dev.unwrap();
         Self {
+            fastflowlm_api_url: language_models.fastflowlm.unwrap_or_default().api_url,
             anthropic: AnthropicSettings {
                 api_url: anthropic.api_url.unwrap(),
                 available_models: anthropic.available_models.unwrap_or_default(),

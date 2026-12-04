@@ -19,6 +19,7 @@ use crate::provider::anthropic_compatible::AnthropicCompatibleLanguageModelProvi
 use crate::provider::bedrock::BedrockLanguageModelProvider;
 use crate::provider::cloud::CloudLanguageModelProvider;
 use crate::provider::copilot_chat::CopilotChatLanguageModelProvider;
+use crate::provider::fastflowlm::{self, FastFlowLmLanguageModelProvider};
 use crate::provider::google::GoogleLanguageModelProvider;
 use crate::provider::llama_cpp::LlamaCppLanguageModelProvider;
 use crate::provider::lmstudio::LmStudioLanguageModelProvider;
@@ -154,9 +155,13 @@ impl CompatibleProviders {
         let mut providers: HashMap<Arc<str>, CompatibleProviderKind> = settings
             .openai_compatible
             .keys()
+            .filter(|id| id.as_ref() != fastflowlm::PROVIDER_SLUG)
             .map(|id| (id.clone(), CompatibleProviderKind::OpenAi))
             .collect();
         for id in settings.anthropic_compatible.keys() {
+            if id.as_ref() == fastflowlm::PROVIDER_SLUG {
+                continue;
+            }
             // The registry has a single provider ID namespace, so a name can
             // only refer to one provider. OpenAI-compatible entries win
             // collisions because they predate Anthropic-compatible ones, so
@@ -249,6 +254,13 @@ fn register_language_model_providers(
         Arc::new(OllamaLanguageModelProvider::new(
             client.http_client(),
             credentials_provider.clone(),
+            cx,
+        )),
+        cx,
+    );
+    registry.register_provider(
+        Arc::new(FastFlowLmLanguageModelProvider::new(
+            client.http_client(),
             cx,
         )),
         cx,

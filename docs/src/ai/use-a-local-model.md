@@ -1,6 +1,6 @@
 ---
 title: Use a Local Model - Zed
-description: Configure llama.cpp, Ollama, LM Studio, local OpenAI-compatible servers, and local edit prediction in Zed.
+description: Configure llama.cpp, Ollama, FastFlowLM, LM Studio, local OpenAI-compatible servers, and local edit prediction in Zed.
 ---
 
 # Use a Local Model
@@ -12,6 +12,7 @@ Use local models when you run the model on your machine or on infrastructure you
 | llama.cpp                         | Yes                  | Separate config | Separate config  | Configure a llama.cpp server for Zed AI features   |
 | LM Studio                         | Yes                  | Separate config | Separate config  | Configure LM Studio for Zed AI features            |
 | Ollama                            | Yes                  | Separate config | Separate config  | Configure Ollama for Zed AI features               |
+| FastFlowLM                        | Yes                  | Separate config | Separate config  | Discover models from a keyless FastFlowLM server  |
 | Local OpenAI-compatible server    | Yes                  | Separate config | Separate config  | Configure base URL, model, and key if needed       |
 | Local/self-hosted edit prediction | Edit Prediction only | No              | No               | Uses [Edit Prediction](./edit-prediction.md) setup |
 
@@ -160,6 +161,24 @@ timeout. Explicit existing settings continue to apply. Ollama's server settings
 may still keep a model loaded indefinitely even when Zed omits the parameter.
 
 If your Ollama server requires a key, enter the key in the provider UI or set `OLLAMA_API_KEY`. For remote Ollama services such as Ollama Turbo, set the API URL to the remote endpoint and provide an API key.
+
+## FastFlowLM {#fastflowlm}
+
+Start [FastFlowLM](https://fastflowlm.com) with at least one model installed. In Agent Settings, open **LLM Providers > FastFlowLM**, enter the server URL, and choose **Save and Refresh**. No API key is required. Zed lists the models installed on the server and uses the capabilities the server reports for each model.
+
+You can also configure the server in your settings file:
+
+```json [settings]
+{
+  "language_models": {
+    "fastflowlm": {
+      "api_url": "http://localhost:52625"
+    }
+  }
+}
+```
+
+By default, FastFlowLM selects its context window. When a model advertises support for context overrides, you can choose a size in the Agent's context-usage menu. The single usage ring uses the capacity reported for the current request; when the server does not report it, Zed shows the capacity as unknown.
 
 ## LM Studio {#lm-studio}
 

@@ -3754,9 +3754,10 @@ impl Thread {
             ContextWindow(capacity) => {
                 self.current_request_context_window = Some(capacity);
                 self.observed_context_window = capacity.filter(|capacity| *capacity > 0);
-                if self.context_size == language_model::ContextSize::Auto
-                    && let Some(turn) = self.running_turn.as_mut()
-                {
+                let uses_observed_capacity = self
+                    .model()
+                    .is_none_or(|model| self.selected_context_window(&model).is_none());
+                if uses_observed_capacity && let Some(turn) = self.running_turn.as_mut() {
                     if let Some(capacity) = self.observed_context_window {
                         if let Some(budget) = turn.context_budget.as_mut() {
                             budget.capacity = capacity;
@@ -3779,15 +3780,17 @@ impl Thread {
     }
 
     fn context_budget_capacity(&self, model: &LanguageModel) -> Option<u64> {
-        if model.provider_id().0.as_ref() != "ollama" {
-            return None;
-        }
-        if self.context_size == language_model::ContextSize::Auto {
-            // The unloaded runner's 4096 fallback is not a confirmed Auto limit.
-            self.observed_context_window
-        } else {
-            self.context_size.num_ctx(model.context_window_limit?)
-        }
+        self.selected_context_window(model)
+            .or(self.observed_context_window)
+    }
+
+    fn selected_context_window(&self, model: &LanguageModel) -> Option<u64> {
+        model
+            .supports_context_window_override
+            .then_some(model.context_window_limit)
+            .flatten()
+            .filter(|limit| *limit > 0)
+            .and_then(|limit| self.context_size.num_ctx(limit))
     }
 
     fn check_context_budget(&self, cx: &App) -> Result<()> {
@@ -7385,6 +7388,7 @@ mod tests {
         let (thread, event_stream, fake) = setup_thread_for_test(cx).await;
         let mut model = fake.model("granite-8b");
         model.provider_id = LanguageModelProviderId::new("ollama");
+        model.supports_context_window_override = true;
         model.max_token_count = 4096;
         model.context_window_limit = Some(131072);
         thread.update(cx, |thread, cx| {

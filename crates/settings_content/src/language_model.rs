@@ -14,6 +14,7 @@ pub struct AllLanguageModelSettingsContent {
     pub anthropic_compatible: Option<HashMap<Arc<str>, AnthropicCompatibleSettingsContent>>,
     pub bedrock: Option<AmazonBedrockSettingsContent>,
     pub deepseek: Option<DeepseekSettingsContent>,
+    pub fastflowlm: Option<FastFlowLmSettingsContent>,
     pub google: Option<GoogleSettingsContent>,
     #[serde(rename = "llama.cpp")]
     pub llama_cpp: Option<LlamaCppSettingsContent>,
@@ -28,6 +29,13 @@ pub struct AllLanguageModelSettingsContent {
     pub x_ai: Option<XAiSettingsContent>,
     #[serde(rename = "zed.dev")]
     pub zed_dot_dev: Option<ZedDotDevSettingsContent>,
+}
+
+#[with_fallible_options]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema, MergeFrom)]
+pub struct FastFlowLmSettingsContent {
+    /// FastFlowLM server URL, with or without the trailing `/v1`.
+    pub api_url: Option<String>,
 }
 
 #[with_fallible_options]

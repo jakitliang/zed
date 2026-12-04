@@ -804,6 +804,7 @@ impl LanguageModelClient for OllamaLanguageModelProvider {
 
 fn language_model(model: &ollama::Model) -> LanguageModel {
     LanguageModel {
+        supports_context_window_override: true,
         context_window_limit: model.model_context_length.filter(|limit| *limit > 0),
         supports_tools: model.supports_tools.unwrap_or(false),
         supports_images: model.supports_vision.unwrap_or(false),
