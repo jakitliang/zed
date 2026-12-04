@@ -1004,7 +1004,13 @@ pub async fn non_streaming_chat_completion<RequestBody>(
 where
     RequestBody: Serialize + ?Sized,
 {
-    let request = chat_completion_request(provider_name, api_url, api_key, extra_headers, request)?;
+    let request = chat_completion_request(
+        provider_name,
+        api_url,
+        Some(api_key),
+        extra_headers,
+        request,
+    )?;
     let host = request.uri().host().unwrap_or(api_url).to_owned();
     let mut response = client
         .send(request)
@@ -1065,6 +1071,31 @@ pub async fn stream_chat_completion<RequestBody>(
     provider_name: &str,
     api_url: &str,
     api_key: &str,
+    extra_headers: &CustomHeaders,
+    request: &RequestBody,
+) -> Result<
+    BoxStream<'static, std::result::Result<ChatCompletionStreamEvent, RequestError>>,
+    RequestError,
+>
+where
+    RequestBody: Serialize + ?Sized,
+{
+    stream_chat_completion_with_auth(
+        client,
+        provider_name,
+        api_url,
+        Some(api_key),
+        extra_headers,
+        request,
+    )
+    .await
+}
+
+async fn stream_chat_completion_with_auth<RequestBody>(
+    client: &dyn HttpClient,
+    provider_name: &str,
+    api_url: &str,
+    api_key: Option<&str>,
     extra_headers: &CustomHeaders,
     request: &RequestBody,
 ) -> Result<
@@ -1161,45 +1192,90 @@ pub async fn stream_completion(
                     Ok(ChatCompletionStreamEvent::Done) => return None,
                     Err(error) => return Some(Err(anyhow!(error))),
                 };
-                match serde_json::from_str::<ResponseStreamResult>(value.get()) {
-                    Ok(ResponseStreamResult::Ok(response)) => Some(Ok(response)),
-                    Ok(ResponseStreamResult::Err { error }) => {
-                        let category = completion::response_error_category(
-                            error.code.as_deref(),
-                            error.error_type.as_deref(),
-                            None,
-                            &error.message,
-                        );
-                        Some(Err(anyhow!(
-                            language_model_core::LanguageModelCompletionError::from_provider_response(
-                                provider_name,
-                                None,
-                                error.code.or(error.error_type),
-                                error.message,
-                                None,
-                                category,
-                            )
-                        )))
-                    }
-                    Err(error) => {
-                        log::error!(
-                            "Failed to parse OpenAI response into ResponseStreamResult: `{}`\n\
-                            Response: `{}`",
-                            error,
-                            value,
-                        );
-                        Some(Err(anyhow!(error)))
-                    }
+                Some(parse_chat_completion_response(&value, provider_name))
+            }
+        })
+        .boxed())
+}
+
+pub async fn stream_keyless_completion<RequestBody, Metadata>(
+    client: &dyn HttpClient,
+    provider_name: &str,
+    api_url: &str,
+    request: &RequestBody,
+) -> Result<BoxStream<'static, Result<(ResponseStreamEvent, Metadata)>>, RequestError>
+where
+    RequestBody: Serialize + ?Sized,
+    Metadata: serde::de::DeserializeOwned + Send + 'static,
+{
+    let events = stream_chat_completion_with_auth(
+        client,
+        provider_name,
+        api_url,
+        None,
+        &CustomHeaders::default(),
+        request,
+    )
+    .await?;
+    let provider_name =
+        language_model_core::LanguageModelProviderName::from(provider_name.to_string());
+    Ok(events
+        .filter_map(move |event| {
+            let provider_name = provider_name.clone();
+            async move {
+                match event {
+                    Ok(ChatCompletionStreamEvent::Done) => None,
+                    Err(error) => Some(Err(error.into())),
+                    Ok(ChatCompletionStreamEvent::Data(value)) => Some(
+                        parse_chat_completion_response(&value, provider_name)
+                            .and_then(|event| Ok((event, serde_json::from_str(value.get())?))),
+                    ),
                 }
             }
         })
         .boxed())
 }
 
+fn parse_chat_completion_response(
+    value: &RawValue,
+    provider_name: language_model_core::LanguageModelProviderName,
+) -> Result<ResponseStreamEvent> {
+    match serde_json::from_str::<ResponseStreamResult>(value.get()) {
+        Ok(ResponseStreamResult::Ok(response)) => Ok(response),
+        Ok(ResponseStreamResult::Err { error }) => {
+            let category = completion::response_error_category(
+                error.code.as_deref(),
+                error.error_type.as_deref(),
+                None,
+                &error.message,
+            );
+            Err(
+                language_model_core::LanguageModelCompletionError::from_provider_response(
+                    provider_name,
+                    None,
+                    error.code.or(error.error_type),
+                    error.message,
+                    None,
+                    category,
+                )
+                .into(),
+            )
+        }
+        Err(error) => {
+            log::error!(
+                "Failed to parse OpenAI response into ResponseStreamResult: `{}`\nResponse: `{}`",
+                error,
+                value,
+            );
+            Err(error.into())
+        }
+    }
+}
+
 fn chat_completion_request<RequestBody>(
     provider_name: &str,
     api_url: &str,
-    api_key: &str,
+    api_key: Option<&str>,
     extra_headers: &CustomHeaders,
     request: &RequestBody,
 ) -> std::result::Result<HttpRequest<AsyncBody>, RequestError>
@@ -1210,11 +1286,16 @@ where
         provider: provider_name.to_string(),
         error,
     })?;
-    HttpRequest::builder()
+    let builder = HttpRequest::builder()
         .method(Method::POST)
         .uri(format!("{api_url}/chat/completions"))
-        .header("Content-Type", "application/json")
-        .header("Authorization", format!("Bearer {}", api_key.trim()))
+        .header("Content-Type", "application/json");
+    let builder = if let Some(api_key) = api_key {
+        builder.header("Authorization", format!("Bearer {}", api_key.trim()))
+    } else {
+        builder
+    };
+    builder
         .extra_headers(extra_headers)
         .body(AsyncBody::from(body))
         .map_err(|error| RequestError::BuildRequestBody {
