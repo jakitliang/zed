@@ -563,7 +563,7 @@ async fn list_models(
         models.push(AvailableModel {
             name: model.id.clone(),
             display_name: model.name.or(Some(model.id)),
-            max_tokens: model.context_window.or(model.max_tokens).unwrap_or(128_000),
+            max_tokens: model.context_window.unwrap_or(0),
             max_output_tokens: model.max_tokens,
             max_completion_tokens: None,
             capabilities: ModelCapabilities {

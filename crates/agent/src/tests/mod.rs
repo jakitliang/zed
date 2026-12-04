@@ -7102,13 +7102,13 @@ async fn test_subagent_compaction_respects_settings_and_context_window(cx: &mut 
 
 #[gpui::test]
 async fn test_subagent_context_limit_warning_when_compaction_unavailable(cx: &mut TestAppContext) {
-    for (enabled, max_tokens, max_output_tokens, warning_tokens) in [
-        (false, 1_000_000, None, 800_000),
-        (true, 79_999, None, 64_000),
-        (true, 100_000, Some(20_001), 80_000),
+    for (max_tokens, max_output_tokens, warning_tokens) in [
+        (1_000_000, None, 800_000),
+        (79_999, None, 64_000),
+        (100_000, Some(20_001), 80_000),
     ] {
         let test = SubagentCompactionTest::new(cx).await;
-        test.configure_compaction(enabled, max_tokens, max_output_tokens, cx);
+        test.configure_compaction(false, max_tokens, max_output_tokens, cx);
         let send = test.send("subagent task prompt", cx);
         let request = test.fake.pending_completions().pop().unwrap();
         test.fake.send_text(&test.model, &request, "partial work");

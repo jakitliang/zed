@@ -59,7 +59,7 @@ For feature-specific model examples, see [Feature-specific Models](#feature-spec
 
 Zed Agent can automatically compact long threads before they reach the selected model's context window. Compaction summarizes earlier messages and keeps the conversation usable without starting a new thread.
 
-Automatic compaction is enabled by default and runs when the thread reaches `90%` of the model's context window. You can change the threshold or disable automatic compaction in `settings.json`:
+Automatic compaction is enabled by default and runs when the thread reaches `90%` of the full effective context window, without subtracting a reply reserve. Zed uses the capacity reported by the provider, then an explicitly selected context size, then the model's known window limit. If none is known, automatic compaction is skipped and you can still run `/compact` manually. You can change the threshold in Settings by searching for **Auto Compact Threshold**, or in `settings.json`:
 
 ```json [settings]
 {

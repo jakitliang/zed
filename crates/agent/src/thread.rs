@@ -117,12 +117,6 @@ pub enum SandboxStatusRefresh {
     Pending(Task<VerifiedSandboxStatus>),
 }
 
-/// Auto-compaction is only available for models whose context window is at least
-/// this large. For smaller models there isn't enough headroom for a compaction
-/// pass to be worthwhile, so we leave the thread uncompacted and let the UI warn
-/// the user instead.
-pub const MIN_COMPACTION_CONTEXT_WINDOW: u64 = 80_000;
-
 #[derive(Debug, thiserror::Error)]
 #[error(
     "Context usage reached the {threshold:.1}% safety limit; the response was stopped. Compact the conversation or start a new thread to continue."
@@ -1417,7 +1411,6 @@ pub struct Thread {
     /// `cumulative_token_usage` for the in-flight completion request. Reset at
     /// the start of each request.
     current_request_token_usage: TokenUsage,
-    current_request_context_window: Option<Option<u64>>,
     observed_context_window: Option<u64>,
     pending_compaction_telemetry: Option<CompactionTelemetry>,
     #[allow(unused)]
@@ -1569,7 +1562,6 @@ impl Thread {
             token_usage_snapshots: HashMap::default(),
             cumulative_token_usage: TokenUsage::default(),
             current_request_token_usage: TokenUsage::default(),
-            current_request_context_window: None,
             observed_context_window: None,
             pending_compaction_telemetry: None,
             initial_project_snapshot: {
@@ -1952,7 +1944,6 @@ impl Thread {
             token_usage_snapshots: db_thread.token_usage_snapshots,
             cumulative_token_usage: db_thread.cumulative_token_usage,
             current_request_token_usage: TokenUsage::default(),
-            current_request_context_window: None,
             observed_context_window: None,
             pending_compaction_telemetry: None,
             initial_project_snapshot: Task::ready(db_thread.initial_project_snapshot).shared(),
@@ -2649,10 +2640,7 @@ impl Thread {
         let input_tokens = total_input_tokens(usage);
 
         Some(acp_thread::TokenUsage {
-            max_tokens: self
-                .current_request_context_window
-                .unwrap_or(Some(model.max_token_count()))
-                .unwrap_or(0),
+            max_tokens: self.effective_context_window().unwrap_or(0),
             max_output_tokens: model.max_output_tokens(),
             used_tokens: usage.total_tokens(),
             input_tokens,
@@ -3086,7 +3074,6 @@ impl Thread {
                     turn.context_budget = budget;
                 }
                 this.current_request_token_usage = TokenUsage::default();
-                this.current_request_context_window = None;
                 anyhow::Ok((model, provider, request))
             })??;
 
@@ -3752,7 +3739,6 @@ impl Thread {
             Stop(StopReason::MaxTokens) => return Err(CompletionError::MaxTokens.into()),
             Stop(StopReason::ToolUse | StopReason::EndTurn) => {}
             ContextWindow(capacity) => {
-                self.current_request_context_window = Some(capacity);
                 self.observed_context_window = capacity.filter(|capacity| *capacity > 0);
                 let uses_observed_capacity = self
                     .model()
@@ -3782,6 +3768,14 @@ impl Thread {
     fn context_budget_capacity(&self, model: &LanguageModel) -> Option<u64> {
         self.selected_context_window(model)
             .or(self.observed_context_window)
+    }
+
+    fn effective_context_window(&self) -> Option<u64> {
+        let model = self.model()?;
+        self.observed_context_window
+            .or_else(|| self.selected_context_window(model))
+            .or_else(|| Some(model.max_token_count()).filter(|limit| *limit > 0))
+            .or(model.context_window_limit.filter(|limit| *limit > 0))
     }
 
     fn selected_context_window(&self, model: &LanguageModel) -> Option<u64> {
@@ -4674,13 +4668,9 @@ impl Thread {
         self.running_turn.is_none()
     }
 
-    pub(crate) fn auto_compaction_enabled(&self, cx: &App) -> bool {
+    pub fn auto_compaction_enabled(&self, cx: &App) -> bool {
         AgentSettings::get_global(cx).auto_compact.enabled
-            && self.input_token_capacity().is_some_and(|max_input_tokens| {
-                // Models with a small context window don't leave enough headroom for a
-                // compaction pass; the UI warns the user about the token limit instead.
-                max_input_tokens >= MIN_COMPACTION_CONTEXT_WINDOW
-            })
+            && self.effective_context_window().is_some()
     }
 
     pub(crate) fn subagent_partial_output(&self) -> String {
@@ -4759,8 +4749,7 @@ impl Thread {
     ) -> Option<CompactionTelemetry> {
         let model = self.model()?;
         let auto_compact = AgentSettings::get_global(cx).auto_compact;
-        let max_tokens = model.max_token_count();
-        let max_input_tokens = self.input_token_capacity()?;
+        let max_tokens = self.effective_context_window().unwrap_or(0);
         let tokens_before = self
             .latest_request_token_usage()
             .map(|usage| total_input_tokens(usage).saturating_add(usage.output_tokens));
@@ -4778,7 +4767,7 @@ impl Thread {
             auto_compact_threshold: auto_compact.threshold.to_string(),
             auto_compact_threshold_tokens: auto_compact_threshold_token_count(
                 auto_compact.threshold,
-                max_input_tokens,
+                max_tokens,
             ),
             retries: 0,
         })
@@ -4799,7 +4788,7 @@ impl Thread {
         }
 
         let auto_compact = AgentSettings::get_global(cx).auto_compact;
-        let max_input_tokens = self.input_token_capacity()?;
+        let context_window = self.effective_context_window()?;
         let (usage_ix, usage) = {
             let this = &self;
             this.messages
@@ -4822,9 +4811,9 @@ impl Thread {
             return None;
         }
 
-        let active_tokens = total_input_tokens(usage).saturating_add(usage.output_tokens);
+        let active_tokens = usage.total_tokens();
         let compaction_threshold =
-            auto_compact_threshold_token_count(auto_compact.threshold, max_input_tokens);
+            auto_compact_threshold_token_count(auto_compact.threshold, context_window);
         if active_tokens < compaction_threshold {
             return None;
         }
@@ -7688,7 +7677,10 @@ mod tests {
             assert_eq!(usage.used_tokens, 35000);
             assert_eq!(thread.model().expect("model").max_token_count, 32768);
         });
-        let model = fake.update_model("fake", |model| model.max_token_count = 4096);
+        let model = fake.update_model("fake", |model| {
+            model.max_token_count = 0;
+            model.context_window_limit = None;
+        });
         thread.update(cx, |thread, cx| {
             thread.set_model(model, cx);
             assert_eq!(
@@ -8112,7 +8104,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_compaction_threshold_accounts_for_max_output_tokens(cx: &mut TestAppContext) {
+    async fn test_compaction_threshold_uses_the_full_window(cx: &mut TestAppContext) {
         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
         let model = fake.update_model("fake", |model| model.max_output_tokens = Some(32_000));
         let user_message_id = ClientUserMessageId::new();
@@ -8127,7 +8119,7 @@ mod tests {
                 thread.request_token_usage.insert(
                     user_message_id.clone(),
                     language_model::TokenUsage {
-                        input_tokens: 871_199,
+                        input_tokens: 899_999,
                         ..Default::default()
                     },
                 );
@@ -8137,7 +8129,8 @@ mod tests {
                 thread.request_token_usage.insert(
                     user_message_id.clone(),
                     language_model::TokenUsage {
-                        input_tokens: 871_200,
+                        input_tokens: 890_000,
+                        output_tokens: 10_000,
                         ..Default::default()
                     },
                 );
@@ -8154,7 +8147,7 @@ mod tests {
                 thread.request_token_usage.insert(
                     user_message_id.clone(),
                     language_model::TokenUsage {
-                        input_tokens: 948_000,
+                        input_tokens: 980_000,
                         ..Default::default()
                     },
                 );
@@ -8164,7 +8157,7 @@ mod tests {
                 thread.request_token_usage.insert(
                     user_message_id.clone(),
                     language_model::TokenUsage {
-                        input_tokens: 948_001,
+                        input_tokens: 980_001,
                         ..Default::default()
                     },
                 );
@@ -8175,7 +8168,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_compaction_threshold_respects_independent_input_limit(cx: &mut TestAppContext) {
+    async fn test_compaction_threshold_uses_full_window_with_independent_input_limit(
+        cx: &mut TestAppContext,
+    ) {
         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
         let model = fake.update_model("fake", |model| {
             model.max_token_count = 200_000;
@@ -8198,7 +8193,7 @@ mod tests {
                     user_message_id.clone(),
                     "near the independent input limit",
                 ));
-                for (input_tokens, expected_target) in [(80_999, None), (81_000, Some(1))] {
+                for (input_tokens, expected_target) in [(179_999, None), (180_000, Some(1))] {
                     thread.request_token_usage.insert(
                         user_message_id.clone(),
                         language_model::TokenUsage {
@@ -8318,29 +8313,55 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_compaction_unavailable_for_small_context_window(cx: &mut TestAppContext) {
+    async fn test_compaction_threshold_resolves_context_window(cx: &mut TestAppContext) {
         let (thread, _event_stream, fake) = setup_thread_for_test(cx).await;
-        // A context window below the minimum disables auto-compaction.
         let model = fake.update_model("fake", |model| {
-            model.max_token_count = MIN_COMPACTION_CONTEXT_WINDOW - 1;
-            model.max_input_tokens = MIN_COMPACTION_CONTEXT_WINDOW - 1;
+            model.max_token_count = 0;
+            model.context_window_limit = Some(20_480);
+            model.supports_context_window_override = true;
         });
         let user_message_id = ClientUserMessageId::new();
 
         cx.update(|cx| {
+            set_auto_compact_settings(
+                cx,
+                agent_settings::AutoCompactSettings {
+                    enabled: true,
+                    threshold: AutoCompactThreshold::Percentage(0.75),
+                },
+            );
             thread.update(cx, |thread, cx| {
-                thread.set_model(model.clone(), cx);
+                thread.set_model(model, cx);
                 thread
                     .messages
                     .push(user_text_message(user_message_id.clone(), "near limit"));
+
                 thread.request_token_usage.insert(
                     user_message_id.clone(),
-                    language_model::TokenUsage {
-                        input_tokens: u64::MAX,
+                    TokenUsage {
+                        input_tokens: 7_679,
                         ..Default::default()
                     },
                 );
+                thread.set_context_size(language_model::ContextSize::Half, cx);
+                assert_eq!(thread.latest_token_usage().unwrap().max_tokens, 10_240);
+                assert_eq!(thread.compaction_message_target_ix(cx), None);
 
+                thread.request_token_usage.insert(
+                    user_message_id,
+                    TokenUsage {
+                        input_tokens: 7_680,
+                        ..Default::default()
+                    },
+                );
+                assert_eq!(thread.compaction_message_target_ix(cx), Some(1));
+
+                thread.observed_context_window = Some(12_288);
+                assert_eq!(thread.latest_token_usage().unwrap().max_tokens, 12_288);
+                assert_eq!(thread.compaction_message_target_ix(cx), None);
+
+                thread.set_context_size(language_model::ContextSize::Auto, cx);
+                assert_eq!(thread.latest_token_usage().unwrap().max_tokens, 20_480);
                 assert_eq!(thread.compaction_message_target_ix(cx), None);
             });
         });
@@ -8434,11 +8455,10 @@ mod tests {
                 usage_events.lock().push(event.0.clone());
             })
         });
-        // A context window below the minimum and no recorded token usage would
-        // both disable *automatic* compaction. Manual compaction forces it anyway.
         let model = fake.update_model("fake", |model| {
-            model.max_token_count = MIN_COMPACTION_CONTEXT_WINDOW - 1;
-            model.max_input_tokens = MIN_COMPACTION_CONTEXT_WINDOW - 1;
+            model.max_token_count = 0;
+            model.max_input_tokens = 0;
+            model.context_window_limit = None;
         });
         let user_message_id = ClientUserMessageId::new();
         let compact_message_id = ClientUserMessageId::new();
@@ -8450,7 +8470,7 @@ mod tests {
                     .messages
                     .push(user_text_message(user_message_id.clone(), "old user"));
                 thread.messages.push(agent_text_message("old assistant"));
-                // Auto-compaction would be a no-op here.
+                assert!(!thread.auto_compaction_enabled(cx));
                 assert_eq!(thread.compaction_message_target_ix(cx), None);
                 thread.context_size = language_model::ContextSize::Half;
                 thread.update_token_usage(

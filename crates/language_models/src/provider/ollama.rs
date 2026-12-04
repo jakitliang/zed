@@ -803,9 +803,18 @@ impl LanguageModelClient for OllamaLanguageModelProvider {
 }
 
 fn language_model(model: &ollama::Model) -> LanguageModel {
+    let context_limit = model.model_context_length.filter(|limit| *limit > 0);
+    let context_window = match model.context_window_source {
+        ollama::ContextWindowSource::Runtime
+        | ollama::ContextWindowSource::LastObserved
+        | ollama::ContextWindowSource::Explicit => Some(model.max_token_count()),
+        ollama::ContextWindowSource::ModelDefault | ollama::ContextWindowSource::Estimate => {
+            context_limit
+        }
+    };
     LanguageModel {
         supports_context_window_override: true,
-        context_window_limit: model.model_context_length.filter(|limit| *limit > 0),
+        context_window_limit: context_limit,
         supports_tools: model.supports_tools.unwrap_or(false),
         supports_images: model.supports_vision.unwrap_or(false),
         supports_thinking: model.supports_thinking.unwrap_or(false),
@@ -816,7 +825,7 @@ fn language_model(model: &ollama::Model) -> LanguageModel {
             PROVIDER_ID,
             PROVIDER_NAME,
             format!("ollama/{}", model.id()),
-            model.max_token_count(),
+            context_window.unwrap_or(0),
         )
     }
 }
@@ -1598,7 +1607,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn idle_runtime_refresh_preserves_capacity_and_invalidation_restores_estimate(
+    fn idle_runtime_refresh_preserves_capacity_and_invalidation_restores_model_limit(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
@@ -1675,7 +1684,7 @@ mod tests {
                     .provided_models(cx)
                     .first()
                     .map(|model| model.max_token_count),
-                Some(4096)
+                Some(131072)
             )
         });
         drop(provider);
@@ -1846,7 +1855,12 @@ mod tests {
         provider.state.update(cx, |state, _| {
             state.fetched_models.first_mut().expect("model").digest = Some("replacement".into());
         });
-        cx.update(|cx| assert_eq!(provider.provided_models(cx).remove(0).max_token_count, 4096));
+        cx.update(|cx| {
+            assert_eq!(
+                provider.provided_models(cx).remove(0).max_token_count,
+                131072
+            )
+        });
         drop(provider);
         cx.run_until_parked();
     }

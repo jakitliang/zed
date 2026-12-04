@@ -12451,21 +12451,19 @@ impl ThreadView {
     }
 
     fn render_token_limit_callout(&self, cx: &mut Context<Self>) -> Option<Callout> {
-        if self.token_limit_callout_dismissed || self.as_native_thread(cx).is_none() {
+        if self.token_limit_callout_dismissed {
+            return None;
+        }
+
+        if self
+            .as_native_thread(cx)?
+            .read(cx)
+            .auto_compaction_enabled(cx)
+        {
             return None;
         }
 
         let token_usage = self.thread.read(cx).token_usage()?;
-
-        // When auto-compaction is available (the model's context window is large
-        // enough), the thread is compacted automatically before it reaches the
-        // limit, so there's no need to warn the user. Models with a context
-        // window that's too small can't be auto-compacted, so we fall back to
-        // the normal warning.
-        if token_usage.max_tokens >= agent::MIN_COMPACTION_CONTEXT_WINDOW {
-            return None;
-        }
-
         let ratio = token_usage.ratio();
 
         let (severity, icon, title) = match ratio {
