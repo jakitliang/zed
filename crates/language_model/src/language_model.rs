@@ -546,6 +546,17 @@ pub trait LanguageModelProvider: LanguageModelClient {
         Vec::new()
     }
 
+    /// Overrides the live usage display only. `Some(None)` means the capacity is unknown.
+    fn usage_display_context_window(
+        &self,
+        _model: &LanguageModel,
+        _cx: &App,
+    ) -> Option<Option<u64>> {
+        None
+    }
+
+    fn refresh_usage_display_context_window(&self, _cx: &mut App) {}
+
     fn is_authenticated(&self, cx: &App) -> bool;
     fn authenticate(&self, cx: &mut App) -> Task<Result<(), AuthenticateError>>;
     fn settings_view(&self, cx: &mut App) -> Option<ProviderSettingsView>;

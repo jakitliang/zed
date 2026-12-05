@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use fs::Fs;
@@ -28,6 +28,8 @@ use crate::AllLanguageModelSettings;
 pub(crate) const PROVIDER_SLUG: &str = "fastflowlm";
 const ID: LanguageModelProviderId = LanguageModelProviderId::new(PROVIDER_SLUG);
 const NAME: LanguageModelProviderName = LanguageModelProviderName::new("FastFlowLM");
+const RUNTIME_CONTEXT_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const RUNTIME_CONTEXT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -204,6 +206,54 @@ async fn discover(client: &dyn HttpClient, api_url: &str) -> Result<Vec<Model>> 
     Ok(models)
 }
 
+#[derive(Deserialize)]
+struct RunningModels {
+    models: Vec<RunningModel>,
+}
+
+#[derive(Deserialize)]
+struct RunningModel {
+    name: Option<String>,
+    model: Option<String>,
+    context_length: Option<serde_json::Value>,
+}
+
+async fn running_context_windows(
+    client: &dyn HttpClient,
+    api_url: &str,
+) -> Result<HashMap<String, u64>> {
+    let server_url = api_url
+        .strip_suffix("/v1")
+        .context("Invalid FastFlowLM API base")?;
+    let mut response = client
+        .get(&format!("{server_url}/api/ps"), AsyncBody::default(), false)
+        .await?;
+    ensure!(
+        response.status().is_success(),
+        "FastFlowLM running-model query returned HTTP {}",
+        response.status()
+    );
+    let mut body = String::new();
+    response.body_mut().read_to_string(&mut body).await?;
+    let mut windows = HashMap::<String, u64>::new();
+    for model in serde_json::from_str::<RunningModels>(&body)?.models {
+        let Some(capacity) = model
+            .context_length
+            .and_then(|value| value.as_u64())
+            .filter(|capacity| *capacity > 0)
+        else {
+            continue;
+        };
+        for id in [model.name, model.model].into_iter().flatten() {
+            windows
+                .entry(id)
+                .and_modify(|current| *current = (*current).min(capacity))
+                .or_insert(capacity);
+        }
+    }
+    Ok(windows)
+}
+
 pub struct State {
     client: Arc<dyn HttpClient>,
     server_url: Option<String>,
@@ -213,10 +263,61 @@ pub struct State {
     refreshing: bool,
     refresh_generation: u64,
     refresh_task: Option<Task<()>>,
+    runtime_context_windows: HashMap<String, u64>,
+    runtime_context_task: Option<Task<()>>,
+    runtime_context_timer: Option<Task<()>>,
     _subscription: Subscription,
 }
 
 impl State {
+    fn refresh_runtime_context(&mut self, cx: &mut Context<Self>) {
+        if self.runtime_context_task.is_some() {
+            return;
+        }
+        let Some(server_url) = self.server_url.clone() else {
+            return;
+        };
+        self.runtime_context_timer = None;
+        let client = self.client.clone();
+        self.runtime_context_task = Some(cx.spawn(async move |this, cx| {
+            let request = async {
+                let api_url = api_base(&server_url)?;
+                running_context_windows(client.as_ref(), &api_url).await
+            }
+            .fuse();
+            let timeout = cx
+                .background_executor()
+                .timer(RUNTIME_CONTEXT_TIMEOUT)
+                .fuse();
+            futures::pin_mut!(request, timeout);
+            let result = futures::select! {
+                result = request => result,
+                () = timeout => Err(anyhow!("FastFlowLM running-model query timed out")),
+            };
+            this.update(cx, |state, cx| {
+                state.runtime_context_task = None;
+                let windows = match result {
+                    Ok(windows) => windows,
+                    Err(error) => {
+                        log::debug!("FastFlowLM context capacity: {error:#}");
+                        HashMap::new()
+                    }
+                };
+                if state.runtime_context_windows != windows {
+                    state.runtime_context_windows = windows;
+                    cx.notify();
+                }
+                state.runtime_context_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(RUNTIME_CONTEXT_REFRESH_INTERVAL)
+                        .await;
+                    this.update(cx, State::refresh_runtime_context).ok();
+                }));
+            })
+            .ok();
+        }));
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
         let Some(server_url) = self.server_url.clone() else {
             return Task::ready(Err(anyhow!("Set the FastFlowLM server URL first")));
@@ -280,6 +381,9 @@ impl FastFlowLmLanguageModelProvider {
             refreshing: false,
             refresh_generation: 0,
             refresh_task: None,
+            runtime_context_windows: HashMap::new(),
+            runtime_context_task: None,
+            runtime_context_timer: None,
             _subscription: cx.observe_global::<SettingsStore>(|this: &mut State, cx| {
                 let url = server_url(cx);
                 if this.server_url != url {
@@ -290,8 +394,12 @@ impl FastFlowLmLanguageModelProvider {
                     this.refreshing = false;
                     this.refresh_generation += 1;
                     this.refresh_task = None;
+                    this.runtime_context_windows.clear();
+                    this.runtime_context_task = None;
+                    this.runtime_context_timer = None;
                     if this.server_url.is_some() {
                         this.start_refresh(cx);
+                        this.refresh_runtime_context(cx);
                     }
                     cx.notify();
                 }
@@ -352,6 +460,27 @@ impl LanguageModelProvider for FastFlowLmLanguageModelProvider {
             .iter()
             .map(Model::language_model)
             .collect()
+    }
+
+    fn usage_display_context_window(&self, model: &LanguageModel, cx: &App) -> Option<Option<u64>> {
+        let state = self.state.read(cx);
+        Some(
+            state
+                .runtime_context_windows
+                .get(model.id.0.as_ref())
+                .copied()
+                .or_else(|| {
+                    state
+                        .models
+                        .iter()
+                        .find(|candidate| candidate.id == model.id.0.as_ref())?
+                        .context_limit()
+                }),
+        )
+    }
+
+    fn refresh_usage_display_context_window(&self, cx: &mut App) {
+        self.state.update(cx, State::refresh_runtime_context);
     }
 
     fn is_authenticated(&self, cx: &App) -> bool {
@@ -535,6 +664,68 @@ mod tests {
     use super::*;
     use futures::TryStreamExt;
     use serde_json::json;
+
+    #[gpui::test]
+    async fn fastflowlm_usage_display_refreshes_and_falls_back(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        let queries = Arc::new(AtomicUsize::new(0));
+        let client = http_client::FakeHttpClient::create(move |request| {
+            let queries = queries.clone();
+            async move {
+                assert_eq!(request.uri().path(), "/api/ps");
+                assert!(!request.headers().contains_key("authorization"));
+                let (status, body) = match queries.fetch_add(1, Ordering::SeqCst) {
+                    0 => (
+                        200,
+                        json!({"models":[
+                            {"name":"capable","context_length":65536},
+                            {"model":"capable","context_length":32768},
+                            {"name":"plain","context_length":"invalid"},
+                            {"name":"unrelated","context_length":4096}
+                        ]}),
+                    ),
+                    1 => (200, json!({"models":[]})),
+                    2 => (
+                        200,
+                        json!({"models":[{"name":"capable","context_length":16384}]}),
+                    ),
+                    _ => (503, json!({})),
+                };
+                Ok(http_client::Response::builder()
+                    .status(status)
+                    .body(AsyncBody::from(body.to_string()))?)
+            }
+        });
+        let provider = cx.update(|cx| FastFlowLmLanguageModelProvider::new(client, cx));
+        provider.state.update(cx, |state, _| {
+            state.server_url = Some("http://fastflowlm.test/v1/".to_owned());
+            state.models = serde_json::from_value(json!([
+                {"id":"capable","flm":{"max_position_embeddings":131072}},
+                {"id":"plain"}
+            ]))
+            .expect("test catalog");
+        });
+        let models = cx.update(|cx| provider.provided_models(cx));
+        for expected in [Some(32768), Some(131072), Some(16384), Some(131072)] {
+            cx.update(|cx| provider.refresh_usage_display_context_window(cx));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                assert_eq!(
+                    provider.usage_display_context_window(&models[0], cx),
+                    Some(expected)
+                );
+                assert_eq!(
+                    provider.usage_display_context_window(&models[1], cx),
+                    Some(None)
+                );
+            });
+        }
+    }
 
     #[gpui::test]
     async fn fastflowlm_discovers_and_streams_without_an_api_key(cx: &mut gpui::TestAppContext) {

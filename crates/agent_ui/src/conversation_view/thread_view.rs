@@ -823,7 +823,15 @@ impl ThreadView {
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
-        subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
+        let mut was_generating = thread.read(cx).status() == ThreadStatus::Generating;
+        subscriptions.push(cx.observe(&thread, move |this, thread, cx| {
+            let is_generating = thread.read(cx).status() == ThreadStatus::Generating;
+            if was_generating && !is_generating {
+                this.refresh_usage_display_context_window(cx);
+            }
+            was_generating = is_generating;
+            cx.notify();
+        }));
 
         let has_slash_completions = session_capabilities.read().has_slash_completions();
         let placeholder = placeholder_text(agent_display_name.as_ref(), has_slash_completions);
@@ -967,12 +975,33 @@ impl ThreadView {
             // usable model
             if let Some(native_thread) = native_connection.thread(thread.read(cx).session_id(), cx)
             {
+                subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.refresh_usage_display_context_window(cx);
+                    }
+                }));
+                subscriptions.push(cx.subscribe(
+                    &LanguageModelRegistry::global(cx),
+                    |this, _, event, cx| {
+                        if let language_model::Event::ProviderStateChanged(provider_id) = event
+                            && this.as_native_thread(cx).is_some_and(|thread| {
+                                thread
+                                    .read(cx)
+                                    .model()
+                                    .is_some_and(|model| &model.provider_id() == provider_id)
+                            })
+                        {
+                            cx.notify();
+                        }
+                    },
+                ));
                 subscriptions.push(cx.subscribe(
                     &native_thread,
                     |this: &mut Self, _thread, _event: &agent::ModelChanged, cx| {
                         if matches!(this.thread_error, Some(ThreadError::NoModelSelected)) {
                             this.clear_thread_error(cx);
                         }
+                        this.refresh_usage_display_context_window(cx);
                     },
                 ));
             }
@@ -1081,6 +1110,7 @@ impl ThreadView {
         this.sync_generating_indicator(cx);
         this.sync_editor_mode(cx);
         this.sync_existing_elicitation_states(window, cx);
+        this.refresh_usage_display_context_window(cx);
         let list_state_for_scroll = this.list_state.clone();
         let thread_view = cx.entity().downgrade();
 
@@ -5029,9 +5059,19 @@ impl ThreadView {
         )
     }
 
+    fn refresh_usage_display_context_window(&self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.as_native_thread(cx)
+            && let Some(model) = thread.read(cx).model()
+            && let Some(provider) =
+                LanguageModelRegistry::read_global(cx).provider(&model.provider_id())
+        {
+            provider.refresh_usage_display_context_window(cx);
+        }
+    }
+
     fn render_token_usage(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let thread = self.thread.read(cx);
-        let Some(usage) = thread.token_usage() else {
+        let Some(mut usage) = thread.token_usage().cloned() else {
             let native_thread = self.as_native_thread(cx)?;
             if native_thread.read(cx).is_empty() {
                 return None;
@@ -5051,6 +5091,14 @@ impl ThreadView {
                     .into_any_element(),
             );
         };
+        if let Some(thread) = self.as_native_thread(cx)
+            && let Some(model) = thread.read(cx).model()
+            && let Some(provider) =
+                LanguageModelRegistry::read_global(cx).provider(&model.provider_id())
+            && let Some(capacity) = provider.usage_display_context_window(model, cx)
+        {
+            usage.max_tokens = capacity.unwrap_or(0);
+        }
         let show_split = usage.max_tokens > 0 && self.supports_split_token_display(cx);
 
         let cost_label = thread.cost().map(|cost| {

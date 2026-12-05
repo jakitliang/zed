@@ -178,7 +178,7 @@ You can also configure the server in your settings file:
 }
 ```
 
-By default, FastFlowLM selects its context window. When a model advertises support for context overrides, you can choose a size in the Agent's context-usage menu. The single usage ring and automatic compaction use the reported capacity, then the selected size, then the model's advertised maximum. If none is known, the ring shows an unknown capacity and you can still use `/compact` manually.
+By default, FastFlowLM selects its context window. When a model advertises support for context overrides, you can choose a size in the Agent's context-usage menu. The single usage ring gets its capacity from the matching loaded model's `context_length` at `/api/ps`. If that is unavailable, the ring shows the model's advertised maximum, or **Unknown** if no maximum is advertised. The ring does not use the requested size or streaming usage metadata as its capacity. This display does not change the [automatic compaction policy](./agent-settings.md#automatic-compaction).
 
 ## LM Studio {#lm-studio}
 
